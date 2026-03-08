@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""
+产品研发组 - 智能角色路由器
+根据消息内容自动识别并路由到对应角色
+"""
+
+import re
+import yaml
+from pathlib import Path
+
+class RoleRouter:
+    def __init__(self):
+        self.config = self._load_config()
+        self.roles = self.config.get('roles', {})
+    
+    def _load_config(self):
+        config_path = Path.home() / ".openclaw/workspace/product-team/role-routing.yaml"
+        if config_path.exists():
+            with open(config_path, 'r') as f:
+                return yaml.safe_load(f)
+        return {}
+    
+    def route(self, message):
+        """根据消息内容路由到对应角色"""
+        message_lower = message.lower()
+        
+        # 1. 检查显式@角色名
+        explicit = self._check_explicit_mention(message)
+        if explicit:
+            return {
+                'role': explicit,
+                'reason': f'显式提及 @{self.roles[explicit]["name"]}',
+                'confidence': 1.0
+            }
+        
+        # 2. 关键词匹配
+        matches = []
+        for role_id, role_config in self.roles.items():
+            score = self._calculate_match_score(message_lower, role_config)
+            if score > 0:
+                matches.append((role_id, score))
+        
+        # 按分数排序
+        matches.sort(key=lambda x: x[1], reverse=True)
+        
+        if not matches:
+            # 默认路由到产品经理
+            return {
+                'role': 'pm',
+                'reason': '未匹配到特定角色，默认转给产品经理分析',
+                'confidence': 0.5
+            }
+        
+        # 如果最高分和第二分差值大，直接路由
+        if len(matches) == 1 or matches[0][1] - matches[1][1] > 0.3:
+            role_id = matches[0][0]
+            return {
+                'role': role_id,
+                'reason': f'匹配关键词：{self._get_matched_keywords(message_lower, self.roles[role_id])}',
+                'confidence': matches[0][1]
+            }
+        
+        # 多个角色分数接近，需要澄清
+        top_roles = [m[0] for m in matches[:3]]
+        return {
+            'role': 'multiple',
+            'candidates': top_roles,
+            'reason': '涉及多个领域，需要澄清',
+            'confidence': matches[0][1]
+        }
+    
+    def _check_explicit_mention(self, message):
+        """检查是否显式@了角色名"""
+        mention_map = {
+            'pm': ['产品经理', '@产品经理', '@pm', '@PM'],
+            'uiux': ['UI设计师', '@UI设计师', '@uiux', '@UI', '@设计师'],
+            'frontend': ['前端', '@前端', '@frontend', '@Frontend', '@前端开发'],
+            'backend': ['后端', '@后端', '@backend', '@Backend', '@后端开发'],
+            'qa': ['测试', '@测试', '@qa', '@QA', '@测试工程师'],
+            'devops': ['运维', '@运维', '@devops', '@DevOps', '@运维工程师']
+        }
+        
+        for role_id, mentions in mention_map.items():
+            for mention in mentions:
+                if mention in message:
+                    return role_id
+        return None
+    
+    def _calculate_match_score(self, message, role_config):
+        """计算匹配分数"""
+        score = 0
+        keywords = role_config.get('keywords', [])
+        patterns = role_config.get('patterns', [])
+        
+        # 关键词匹配
+        for keyword in keywords:
+            if keyword.lower() in message:
+                score += 0.2
+        
+        # 模式匹配
+        for pattern in patterns:
+            try:
+                if re.search(pattern, message, re.IGNORECASE):
+                    score += 0.3
+            except:
+                pass
+        
+        return min(score, 1.0)
+    
+    def _get_matched_keywords(self, message, role_config):
+        """获取匹配的关键词"""
+        matched = []
+        for keyword in role_config.get('keywords', []):
+            if keyword.lower() in message:
+                matched.append(keyword)
+        return '、'.join(matched[:3])
+    
+    def format_response(self, route_result):
+        """格式化路由响应"""
+        role_id = route_result['role']
+        
+        if role_id == 'multiple':
+            candidates = route_result['candidates']
+            roles_info = []
+            for rid in candidates:
+                if rid in self.roles:
+                    r = self.roles[rid]
+                    roles_info.append(f"{r['emoji']} {r['name']}")
+            return f"🤔 这个问题涉及多个领域：{', '.join(roles_info)}\n\n请问你主要是指哪方面？或者直接 @角色名 来指定。"
+        
+        if role_id in self.roles:
+            role = self.roles[role_id]
+            return f"{role['emoji']} 已转给 **{role['name']}**\n\n💡 {route_result['reason']}"
+        
+        return "📋 已转给 **产品经理** 分析需求"
+
+# 测试
+if __name__ == "__main__":
+    router = RoleRouter()
+    
+    test_messages = [
+        "设计一个首页",
+        "写个登录API",
+        "页面怎么实现响应式",
+        "部署到测试环境",
+        "测试一下这个功能",
+        "我要开发一个电商小程序"
+    ]
+    
+    for msg in test_messages:
+        result = router.route(msg)
+        response = router.format_response(result)
+        print(f"\n📝 消息: {msg}")
+        print(f"📍 路由: {response}")

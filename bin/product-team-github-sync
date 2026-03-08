@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""
+产品研发组 - GitHub 集成脚本
+自动同步 PR、Issue 状态到任务看板
+"""
+
+import os
+import json
+import requests
+from pathlib import Path
+
+GITHUB_REPO = "zwybirth/zwy_self_repository"
+GITHUB_API = f"https://api.github.com/repos/{GITHUB_REPO}"
+
+def get_github_token():
+    """获取 GitHub Token"""
+    return os.getenv("GITHUB_OPS_API_KEY", "")
+
+def sync_pull_requests():
+    """同步 Pull Request 状态"""
+    token = get_github_token()
+    if not token:
+        print("❌ GitHub Token 未配置")
+        return
+    
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    
+    # 获取 open PRs
+    response = requests.get(f"{GITHUB_API}/pulls?state=open", headers=headers)
+    
+    if response.status_code == 200:
+        prs = response.json()
+        print(f"📋 发现 {len(prs)} 个 Open PR")
+        
+        for pr in prs:
+            # 创建或更新任务卡片
+            create_task_from_pr(pr)
+    else:
+        print(f"❌ 获取 PR 失败: {response.status_code}")
+
+def create_task_from_pr(pr):
+    """从 PR 创建任务卡片"""
+    kanban_path = Path.home() / ".openclaw/workspace/product-team/kanban"
+    
+    # 根据 PR 状态确定看板位置
+    if pr["draft"]:
+        status_dir = kanban_path / "in-progress"
+    else:
+        status_dir = kanban_path / "testing"
+    
+    task_file = status_dir / f"PR-{pr['number']}.md"
+    
+    content = f"""# {pr['title']}
+
+**类型**: Pull Request  
+**PR 编号**: #{pr['number']}  
+**作者**: @{pr['user']['login']}  
+**状态**: {pr['state']}  
+**分支**: `{pr['head']['ref']}` → `{pr['base']['ref']}`
+
+## 描述
+
+{pr['body'] or '_无描述_'}
+
+## 链接
+
+- [查看 PR]({pr['html_url']})
+- [查看文件变更]({pr['html_url']}/files)
+
+## 检查清单
+
+- [ ] 代码审查通过
+- [ ] 测试通过
+- [ ] 文档更新
+- [ ] 部署验证
+
+---
+**同步时间**: {pr['updated_at']}
+"""
+    
+    with open(task_file, 'w') as f:
+        f.write(content)
+    
+    print(f"  ✅ 已同步 PR #{pr['number']}: {pr['title']}")
+
+def sync_issues():
+    """同步 GitHub Issues"""
+    token = get_github_token()
+    if not token:
+        return
+    
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    
+    # 获取 open issues
+    response = requests.get(f"{GITHUB_API}/issues?state=open", headers=headers)
+    
+    if response.status_code == 200:
+        issues = response.json()
+        print(f"🐛 发现 {len(issues)} 个 Open Issue")
+        
+        for issue in issues:
+            if "pull_request" not in issue:
+                create_task_from_issue(issue)
+
+def create_task_from_issue(issue):
+    """从 Issue 创建任务卡片"""
+    kanban_path = Path.home() / ".openclaw/workspace/product-team/kanban"
+    
+    # 根据标签确定状态
+    labels = [l['name'] for l in issue.get('labels', [])]
+    
+    if 'bug' in labels:
+        status_dir = kanban_path / "todo"
+        task_type = "Bug"
+    elif 'feature' in labels:
+        status_dir = kanban_path / "todo"
+        task_type = "Feature"
+    elif 'enhancement' in labels:
+        status_dir = kanban_path / "todo"
+        task_type = "Enhancement"
+    else:
+        status_dir = kanban_path / "todo"
+        task_type = "Task"
+    
+    task_file = status_dir / f"Issue-{issue['number']}.md"
+    
+    content = f"""# {issue['title']}
+
+**类型**: {task_type}  
+**Issue 编号**: #{issue['number']}  
+**报告者**: @{issue['user']['login']}  
+**标签**: {', '.join(labels) or '无'}
+
+## 描述
+
+{issue['body'] or '_无描述_'}
+
+## 链接
+
+- [查看 Issue]({issue['html_url']})
+
+---
+**创建时间**: {issue['created_at']}
+**更新时间**: {issue['updated_at']}
+"""
+    
+    with open(task_file, 'w') as f:
+        f.write(content)
+    
+    print(f"  ✅ 已同步 Issue #{issue['number']}: {issue['title']}")
+
+def check_ci_status():
+    """检查 CI/CD 状态"""
+    token = get_github_token()
+    if not token:
+        return
+    
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    
+    # 获取最近的 workflow runs
+    response = requests.get(
+        f"{GITHUB_API}/actions/runs?per_page=10",
+        headers=headers
+    )
+    
+    if response.status_code == 200:
+        runs = response.json().get('workflow_runs', [])
+        print(f"🚀 发现 {len(runs)} 个最近工作流")
+        
+        for run in runs[:5]:  # 只显示最近的5个
+            status_icon = "✅" if run['conclusion'] == 'success' else "❌" if run['conclusion'] == 'failure' else "🔄"
+            print(f"  {status_icon} {run['name']}: {run['conclusion'] or run['status']}")
+
+if __name__ == "__main__":
+    print("🔄 同步 GitHub 数据...\n")
+    
+    try:
+        sync_pull_requests()
+        print()
+        sync_issues()
+        print()
+        check_ci_status()
+        
+        print("\n✅ GitHub 同步完成")
+    except Exception as e:
+        print(f"\n❌ 同步失败: {e}")

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.openclaw.watch</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/node</string>
+        <string>/Users/agents/.openclaw/bin/claw</string>
+        <string>watch</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>WorkingDirectory</key>
+    <string>/Users/agents/.openclaw</string>
+    <key>StandardOutPath</key>
+    <string>/Users/agents/.openclaw/.memory_index/watch.out</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/agents/.openclaw/.memory_index/watch.err</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>OPENCLAW_MEMORY</key>
+        <string>/Users/agents/.openclaw/memory</string>
+        <key>OPENCLAW_INDEX</key>
+        <string>/Users/agents/.openclaw/.memory_index</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>

@@ -1,0 +1,1 @@
+Web search failed (2x), memory_store failed due to sqlite3 bindings error. System logs: Could not locate node_sqlite3.node in 10 possible paths.

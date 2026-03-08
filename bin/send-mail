@@ -1,0 +1,55 @@
+#!/usr/bin/env node
+/**
+ * send-mail - 发送邮件工具
+ * 使用 126.com SMTP
+ */
+
+const nodemailer = require('nodemailer');
+
+const SMTP_CONFIG = {
+  host: 'smtp.126.com',
+  port: 465,
+  secure: true,
+  auth: {
+    user: 'zhaibingcai@126.com',
+    pass: 'AKxqjTGaPsn4L7Nb'
+  }
+};
+
+async function sendMail(to, subject, text, html) {
+  const transporter = nodemailer.createTransport(SMTP_CONFIG);
+  
+  const info = await transporter.sendMail({
+    from: '"OpenClaw Agent" <zhaibingcai@126.com>',
+    to: to,
+    subject: subject,
+    text: text,
+    html: html
+  });
+  
+  console.log('Email sent:', info.messageId);
+  return info;
+}
+
+// CLI 用法
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  
+  if (args.length < 3) {
+    console.log('Usage: send-mail <to> <subject> <text-file>');
+    process.exit(1);
+  }
+  
+  const [to, subject, textFile] = args;
+  const fs = require('fs');
+  const text = fs.readFileSync(textFile, 'utf-8');
+  
+  sendMail(to, subject, text)
+    .then(() => console.log('✅ Email sent successfully'))
+    .catch(err => {
+      console.error('❌ Failed to send email:', err);
+      process.exit(1);
+    });
+}
+
+module.exports = { sendMail };

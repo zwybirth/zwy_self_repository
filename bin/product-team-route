@@ -1,0 +1,40 @@
+#!/bin/bash
+# 产品研发组 - 快速路由查询
+# 用法: product-team-route "消息内容"
+
+if [ $# -eq 0 ]; then
+    echo "用法: product-team-route \"消息内容\""
+    exit 1
+fi
+
+MESSAGE="$1"
+
+# 关键词匹配路由（按优先级排序）
+if echo "$MESSAGE" | grep -qi "@产品经理\|@pm"; then
+    echo "pm|产品经理|📋|显式提及产品经理"
+elif echo "$MESSAGE" | grep -qi "@UI\|@设计师\|@uiux"; then
+    echo "uiux|UI/UX设计师|🎨|显式提及UI设计师"
+elif echo "$MESSAGE" | grep -qi "@前端\|@frontend"; then
+    echo "frontend|前端开发|💻|显式提及前端开发"
+elif echo "$MESSAGE" | grep -qi "@后端\|@backend"; then
+    echo "backend|后端开发|⚙️|显式提及后端开发"
+elif echo "$MESSAGE" | grep -qi "@测试\|@qa"; then
+    echo "qa|测试工程师|🧪|显式提及测试工程师"
+elif echo "$MESSAGE" | grep -qi "@运维\|@devops"; then
+    echo "devops|运维工程师|🚀|显式提及运维工程师"
+elif echo "$MESSAGE" | grep -qi "部署\|Docker\|K8s\|Kubernetes\|上线\|CI/CD\|Jenkins\|运维\|环境配置"; then
+    echo "devops|运维工程师|🚀|匹配关键词：部署/运维"
+elif echo "$MESSAGE" | grep -qi "测试\|Bug\|用例\|质量\|Selenium\|验证"; then
+    echo "qa|测试工程师|🧪|匹配关键词：测试"
+elif echo "$MESSAGE" | grep -qi "API\|后端\|接口\|数据库\|服务器\|Go\|Java\|Python\|微服务"; then
+    echo "backend|后端开发|⚙️|匹配关键词：API/后端"
+elif echo "$MESSAGE" | grep -qi "前端\|页面\|React\|Vue\|Angular\|HTML\|CSS\|组件\|JavaScript"; then
+    echo "frontend|前端开发|💻|匹配关键词：前端/页面"
+elif echo "$MESSAGE" | grep -qi "设计\|UI\|UX\|视觉\|Figma\|Sketch\|原型\|交互"; then
+    echo "uiux|UI/UX设计师|🎨|匹配关键词：设计/UI"
+elif echo "$MESSAGE" | grep -qi "@产品经理\|@pm\|需求\|产品\|分析\|规划"; then
+    echo "pm|产品经理|📋|匹配关键词：需求/产品"
+else
+    # 默认路由到产品经理
+    echo "pm|产品经理|📋|默认路由：产品经理分析需求"
+fi

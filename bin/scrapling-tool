@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""
+Scrapling 网页抓取工具
+快速抓取网页并提取数据
+"""
+
+import sys
+import json
+import argparse
+from urllib.parse import urljoin, urlparse
+
+def install_scrapling():
+    """安装 Scrapling 依赖"""
+    import subprocess
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "scrapling", "playwright", "pandas"])
+    subprocess.check_call([sys.executable, "-m", "playwright", "install", "chromium"])
+    print("✅ Scrapling 安装完成")
+
+def fetch_url(url, selector=None, render=False):
+    """抓取单个 URL"""
+    try:
+        from scrapling import Scrapling
+        
+        scraper = Scrapling()
+        
+        if render:
+            page = scraper.render(url)
+        else:
+            page = scraper.fetch(url)
+        
+        result = {
+            "url": url,
+            "title": page.title,
+            "status": 200
+        }
+        
+        if selector:
+            elements = page.css_select(selector)
+            result["data"] = [el.text for el in elements]
+        else:
+            result["text"] = page.text[:1000]  # 前1000字符
+        
+        return result
+        
+    except Exception as e:
+        return {"url": url, "error": str(e)}
+
+def main():
+    parser = argparse.ArgumentParser(description="Scrapling 网页抓取工具")
+    parser.add_argument("url", help="要抓取的 URL")
+    parser.add_argument("--selector", "-s", help="CSS 选择器提取数据")
+    parser.add_argument("--render", "-r", action="store_true", help="使用浏览器渲染（支持 JS）")
+    parser.add_argument("--json", "-j", action="store_true", help="JSON 格式输出")
+    parser.add_argument("--install", action="store_true", help="安装依赖")
+    
+    args = parser.parse_args()
+    
+    if args.install:
+        install_scrapling()
+        return
+    
+    result = fetch_url(args.url, args.selector, args.render)
+    
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"URL: {result['url']}")
+        if 'title' in result:
+            print(f"标题: {result['title']}")
+        if 'data' in result:
+            print(f"\n提取数据 ({len(result['data'])} 条):")
+            for i, item in enumerate(result['data'][:10], 1):
+                print(f"  {i}. {item[:100]}")
+        if 'text' in result:
+            print(f"\n内容预览:\n{result['text'][:500]}...")
+        if 'error' in result:
+            print(f"❌ 错误: {result['error']}")
+
+if __name__ == "__main__":
+    main()

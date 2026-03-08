@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""
+产品研发组 - 每周进度报告生成器
+每周五 17:00 自动发送
+"""
+
+import os
+import json
+from datetime import datetime, timedelta
+from pathlib import Path
+
+def get_task_board():
+    """获取看板任务状态"""
+    kanban_path = Path.home() / ".openclaw/workspace/product-team/kanban"
+    
+    board = {
+        "todo": [],
+        "in-progress": [],
+        "testing": [],
+        "deploy": [],
+        "done": []
+    }
+    
+    for status in board.keys():
+        status_path = kanban_path / status
+        if status_path.exists():
+            for task_file in status_path.glob("*.md"):
+                with open(task_file, 'r') as f:
+                    content = f.read()
+                    board[status].append({
+                        "id": task_file.stem,
+                        "title": content.split('\n')[0].replace('# ', ''),
+                        "assignee": extract_assignee(content),
+                        "due_date": extract_due_date(content)
+                    })
+    
+    return board
+
+def extract_assignee(content):
+    """从任务内容提取负责人"""
+    for line in content.split('\n'):
+        if '负责人:' in line or 'Assignee:' in line:
+            return line.split(':')[-1].strip()
+    return "未分配"
+
+def extract_due_date(content):
+    """从任务内容提取截止日期"""
+    for line in content.split('\n'):
+        if '截止日期:' in line or 'Due:' in line:
+            return line.split(':')[-1].strip()
+    return "未设置"
+
+def generate_weekly_report():
+    """生成周报"""
+    board = get_task_board()
+    
+    # 计算本周完成的任务
+    completed_this_week = board["done"]
+    
+    # 进行中的任务
+    in_progress = board["in-progress"] + board["testing"] + board["deploy"]
+    
+    # 下周计划（待处理）
+    next_week = board["todo"]
+    
+    report = f"""# 📊 产品研发组 - 每周进度报告
+
+**报告周期**: {datetime.now().strftime('%Y-%m-%d')}  
+**生成时间**: {datetime.now().strftime('%Y-%m-%d %H:%M')}
+
+---
+
+## ✅ 本周已完成任务 ({len(completed_this_week)})
+
+"""
+    
+    if completed_this_week:
+        for task in completed_this_week:
+            report += f"- ✅ **{task['title']}** - @{task['assignee']}\n"
+    else:
+        report += "_本周暂无完成任务_\n"
+    
+    report += f"\n## 🔄 进行中任务 ({len(in_progress)})\n\n"
+    
+    if in_progress:
+        for task in in_progress:
+            report += f"- 🔄 **{task['title']}** - @{task['assignee']} (预计: {task['due_date']})\n"
+    else:
+        report += "_暂无进行中任务_\n"
+    
+    report += f"\n## 📅 下周计划 ({len(next_week)})\n\n"
+    
+    if next_week:
+        for task in next_week:
+            report += f"- ⏳ **{task['title']}** - @{task['assignee']}\n"
+    else:
+        report += "_暂无待处理任务_\n"
+    
+    # 统计信息
+    total = sum(len(v) for v in board.values())
+    completion_rate = len(completed_this_week) / total * 100 if total > 0 else 0
+    
+    report += f"""
+---
+
+## 📈 数据统计
+
+- **总任务数**: {total}
+- **已完成**: {len(completed_this_week)} ({completion_rate:.1f}%)
+- **进行中**: {len(in_progress)}
+- **待处理**: {len(next_week)}
+
+## 🔗 相关链接
+
+- [任务看板](file://{Path.home()}/.openclaw/workspace/product-team/kanban)
+- [GitHub 仓库](https://github.com/zwybirth/zwy_self_repository)
+- [迭代文档](file://{Path.home()}/.openclaw/workspace/product-team/sprints)
+
+---
+*本报告由 OpenClaw 自动生成*
+"""
+    
+    return report
+
+def save_report():
+    """保存并发送报告"""
+    report = generate_weekly_report()
+    
+    # 保存到文件
+    report_dir = Path.home() / ".openclaw/workspace/product-team/reports"
+    report_dir.mkdir(exist_ok=True)
+    
+    filename = f"weekly-report-{datetime.now().strftime('%Y-%m-%d')}.md"
+    report_path = report_dir / filename
+    
+    with open(report_path, 'w') as f:
+        f.write(report)
+    
+    print(f"✅ 周报已生成: {report_path}")
+    
+    # 发送邮件
+    send_email(report_path)
+    
+    return report_path
+
+def send_email(report_path):
+    """发送邮件"""
+    import subprocess
+    
+    cmd = [
+        "/Users/agents/.openclaw/bin/send-mail",
+        "769136390@qq.com",
+        f"📊 产品研发组周报 - {datetime.now().strftime('%Y-%m-%d')}",
+        str(report_path)
+    ]
+    
+    try:
+        subprocess.run(cmd, check=True)
+        print("✅ 邮件已发送")
+    except subprocess.CalledProcessError as e:
+        print(f"❌ 邮件发送失败: {e}")
+
+if __name__ == "__main__":
+    save_report()

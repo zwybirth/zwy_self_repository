@@ -1,0 +1,232 @@
+#!/usr/bin/env node
+/**
+ * claw-migrate - 记忆系统数据迁移工具
+ * 将旧记忆文件迁移到新的分层存储结构
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { DatabaseSync } = require('node:sqlite');
+
+const MEMORY_DIR = process.env.OPENCLAW_MEMORY || '/Users/agents/.openclaw/memory';
+const OLD_MEMORY_DIR = '/Users/agents/.openclaw/workspace/memory';
+const INDEX_DIR = process.env.OPENCLAW_INDEX || '/Users/agents/.openclaw/.memory_index';
+const DB_PATH = path.join(INDEX_DIR, 'index.db');
+
+// 颜色输出
+const colors = {
+  reset: '\x1b[0m',
+  green: '\x1b[32m',
+  yellow: '\x1b[33m',
+  red: '\x1b[31m',
+  blue: '\x1b[34m'
+};
+
+function log(message, color = 'reset') {
+  console.log(`${colors[color]}${message}${colors.reset}`);
+}
+
+// 获取数据库连接
+function getDb() {
+  return new DatabaseSync(DB_PATH);
+}
+
+// 智能分类文件
+function classifyFile(filePath, content) {
+  const filename = path.basename(filePath);
+  const relativePath = path.relative(MEMORY_DIR, filePath);
+  
+  // 根据文件名和路径分类
+  if (filename.match(/soul|identity|user/i) || relativePath.includes('core/')) {
+    return 'core';
+  }
+  
+  if (filename.match(/^\d{4}-\d{2}-\d{2}/) || relativePath.includes('daily/')) {
+    return 'daily';
+  }
+  
+  if (content) {
+    // 根据内容分类
+    if (content.match(/项目|project|任务|todo/i)) {
+      return 'bank/projects';
+    }
+    if (content.match(/人物|person|用户|contact/i)) {
+      return 'bank/people';
+    }
+    if (content.match(/概念|concept|知识|knowledge/i)) {
+      return 'bank/concepts';
+    }
+    if (content.match(/浏览|browser|history|session/i)) {
+      return 'bank/browsing';
+    }
+  }
+  
+  // 默认分类
+  return 'bank/concepts';
+}
+
+// 迁移单个文件
+function migrateFile(sourcePath, dryRun = false) {
+  const content = fs.readFileSync(sourcePath, 'utf-8');
+  const category = classifyFile(sourcePath, content);
+  const filename = path.basename(sourcePath);
+  
+  // 构建目标路径
+  let targetDir = path.join(MEMORY_DIR, category);
+  if (category === 'daily') {
+    // 提取日期
+    const dateMatch = filename.match(/(\d{4}-\d{2}-\d{2})/);
+    if (dateMatch) {
+      targetDir = path.join(MEMORY_DIR, 'daily');
+    }
+  }
+  
+  const targetPath = path.join(targetDir, filename);
+  
+  // 检查是否已存在
+  if (fs.existsSync(targetPath)) {
+    const sourceStat = fs.statSync(sourcePath);
+    const targetStat = fs.statSync(targetPath);
+    
+    if (sourceStat.mtime <= targetStat.mtime) {
+      return { status: 'skipped', source: sourcePath, target: targetPath, reason: '已是最新' };
+    }
+  }
+  
+  if (!dryRun) {
+    // 确保目录存在
+    fs.mkdirSync(targetDir, { recursive: true });
+    
+    // 复制文件
+    fs.copyFileSync(sourcePath, targetPath);
+    
+    // 保留原始修改时间
+    const sourceStat = fs.statSync(sourcePath);
+    fs.utimesSync(targetPath, sourceStat.atime, sourceStat.mtime);
+  }
+  
+  return { status: 'migrated', source: sourcePath, target: targetPath, category };
+}
+
+// 扫描并迁移所有文件
+function migrateAll(options = {}) {
+  const { dryRun = false, source = OLD_MEMORY_DIR } = options;
+  
+  log('\n🔄 开始数据迁移...', 'blue');
+  log(`源目录: ${source}`, 'blue');
+  log(`目标目录: ${MEMORY_DIR}`, 'blue');
+  if (dryRun) {
+    log('⚠️  干运行模式 - 不会实际修改文件', 'yellow');
+  }
+  log('');
+  
+  const results = {
+    migrated: 0,
+    skipped: 0,
+    failed: 0,
+    byCategory: {}
+  };
+  
+  // 扫描源目录
+  function scanDir(dir) {
+    const items = fs.readdirSync(dir);
+    
+    for (const item of items) {
+      const fullPath = path.join(dir, item);
+      const stat = fs.statSync(fullPath);
+      
+      if (stat.isDirectory() && !item.startsWith('.') && !item.startsWith('node_modules')) {
+        scanDir(fullPath);
+      } else if (item.endsWith('.md')) {
+        try {
+          const result = migrateFile(fullPath, dryRun);
+          
+          if (result.status === 'migrated') {
+            results.migrated++;
+            results.byCategory[result.category] = (results.byCategory[result.category] || 0) + 1;
+            log(`✅ ${path.basename(result.source)} → ${result.category}`, 'green');
+          } else {
+            results.skipped++;
+          }
+        } catch (err) {
+          results.failed++;
+          log(`❌ 失败: ${fullPath} - ${err.message}`, 'red');
+        }
+      }
+    }
+  }
+  
+  if (fs.existsSync(source)) {
+    scanDir(source);
+  }
+  
+  // 输出统计
+  log('\n📊 迁移统计:', 'blue');
+  log(`  已迁移: ${results.migrated}`, 'green');
+  log(`  已跳过: ${results.skipped}`, 'yellow');
+  log(`  失败: ${results.failed}`, results.failed > 0 ? 'red' : 'reset');
+  
+  if (results.migrated > 0) {
+    log('\n📁 按分类统计:', 'blue');
+    for (const [category, count] of Object.entries(results.byCategory)) {
+      log(`  ${category}: ${count} 文件`, 'blue');
+    }
+  }
+  
+  return results;
+}
+
+// 重建索引
+function rebuildIndex() {
+  log('\n🔄 重建索引...', 'blue');
+  
+  const { execSync } = require('child_process');
+  try {
+    execSync('claw rebuild', { stdio: 'inherit' });
+    log('✅ 索引重建完成', 'green');
+  } catch (err) {
+    log(`❌ 索引重建失败: ${err.message}`, 'red');
+  }
+}
+
+// CLI
+function main() {
+  const args = process.argv.slice(2);
+  const dryRun = args.includes('--dry-run') || args.includes('-n');
+  const skipIndex = args.includes('--skip-index');
+  const source = args.find(arg => arg.startsWith('--source='))?.split('=')[1] || OLD_MEMORY_DIR;
+  
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log(`
+用法: claw-migrate [选项]
+
+选项:
+  --dry-run, -n     干运行模式，不实际修改文件
+  --skip-index      迁移后跳过索引重建
+  --source=PATH     指定源目录（默认: ${OLD_MEMORY_DIR}）
+  --help, -h        显示帮助
+
+示例:
+  claw-migrate              # 执行迁移并重建索引
+  claw-migrate --dry-run    # 预览将要迁移的文件
+  claw-migrate --source=/path/to/old/memory
+    `);
+    return;
+  }
+  
+  // 执行迁移
+  const results = migrateAll({ dryRun, source });
+  
+  // 重建索引
+  if (!dryRun && !skipIndex && results.migrated > 0) {
+    rebuildIndex();
+  }
+  
+  log('\n✨ 迁移完成！', 'green');
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = { migrateFile, migrateAll };

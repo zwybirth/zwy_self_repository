@@ -1,0 +1,256 @@
+#!/usr/bin/env node
+/**
+ * claw-watch - 增强版文件监控守护进程
+ * 使用 fsevents 实时监控文件变化并自动索引
+ */
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const MEMORY_DIR = process.env.OPENCLAW_MEMORY || '/Users/agents/.openclaw/memory';
+const INDEX_DIR = process.env.OPENCLAW_INDEX || '/Users/agents/.openclaw/.memory_index';
+const DB_PATH = path.join(INDEX_DIR, 'index.db');
+const LOG_FILE = path.join(INDEX_DIR, 'watch.log');
+
+// 防抖配置
+const DEBOUNCE_MS = 2000;
+const BATCH_SIZE = 10;
+
+// 全局状态
+const pendingFiles = new Set();
+let debounceTimer = null;
+let isIndexing = false;
+
+// 日志
+function log(message) {
+  const timestamp = new Date().toISOString();
+  const logLine = `[${timestamp}] ${message}\n`;
+  console.log(logLine.trim());
+  fs.appendFileSync(LOG_FILE, logLine);
+}
+
+// 数据库连接
+function getDb() {
+  return new DatabaseSync(DB_PATH);
+}
+
+// 计算文件哈希
+function hashFile(filePath) {
+  const content = fs.readFileSync(filePath, 'utf-8');
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
+// 按标题分块 Markdown
+function chunkMarkdown(content, filePath) {
+  const lines = content.split('\n');
+  const chunks = [];
+  let currentChunk = { lines: [], startLine: 0 };
+  
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if ((line.startsWith('# ') || line.trim() === '') && currentChunk.lines.length > 0) {
+      chunks.push({
+        id: `${filePath}:${currentChunk.startLine}`,
+        file_path: filePath,
+        start_line: currentChunk.startLine,
+        end_line: i,
+        content: currentChunk.lines.join('\n')
+      });
+      currentChunk = { lines: [], startLine: i + 1 };
+    }
+    currentChunk.lines.push(line);
+  }
+  
+  if (currentChunk.lines.length > 0) {
+    chunks.push({
+      id: `${filePath}:${currentChunk.startLine}`,
+      file_path: filePath,
+      start_line: currentChunk.startLine,
+      end_line: lines.length,
+      content: currentChunk.lines.join('\n')
+    });
+  }
+  
+  return chunks;
+}
+
+// 索引单个文件
+function indexFile(filePath) {
+  try {
+    const db = getDb();
+    const stats = fs.statSync(filePath);
+    const hash = hashFile(filePath);
+    const relativePath = path.relative(MEMORY_DIR, filePath);
+    
+    // 检查是否需要更新
+    const stmt = db.prepare('SELECT hash FROM files WHERE path = ?');
+    const existing = stmt.get(relativePath);
+    
+    if (existing && existing.hash === hash) {
+      db.close();
+      return { status: 'unchanged', path: relativePath };
+    }
+    
+    // 删除旧块
+    db.prepare('DELETE FROM chunks WHERE file_path = ?').run(relativePath);
+    
+    // 解析新块
+    const content = fs.readFileSync(filePath, 'utf-8');
+    const chunks = chunkMarkdown(content, relativePath);
+    
+    // 先更新文件记录
+    db.prepare(`
+      INSERT OR REPLACE INTO files (path, mtime, size, hash, tier, last_access)
+      VALUES (?, ?, ?, ?, 'hot', ?)
+    `).run(relativePath, Math.floor(stats.mtimeMs / 1000), stats.size, hash, Date.now());
+    
+    // 插入块记录
+    const insertChunk = db.prepare(`
+      INSERT INTO chunks (id, file_path, start_line, end_line, content)
+      VALUES (?, ?, ?, ?, ?)
+    `);
+    const insertFts = db.prepare(`INSERT INTO fts (content) VALUES (?)`);
+    
+    for (const chunk of chunks) {
+      insertChunk.run(chunk.id, chunk.file_path, chunk.start_line, chunk.end_line, chunk.content);
+      insertFts.run(chunk.content);
+    }
+    
+    db.close();
+    return { status: 'indexed', path: relativePath, chunks: chunks.length };
+  } catch (err) {
+    return { status: 'error', path: filePath, error: err.message };
+  }
+}
+
+// 批量处理队列
+async function processBatch() {
+  if (isIndexing || pendingFiles.size === 0) return;
+  
+  isIndexing = true;
+  const batch = Array.from(pendingFiles).slice(0, BATCH_SIZE);
+  pendingFiles.clear();
+  
+  log(`🔄 批量索引 ${batch.length} 个文件...`);
+  
+  const results = { indexed: 0, unchanged: 0, errors: 0 };
+  
+  for (const filePath of batch) {
+    // 检查文件是否还存在
+    if (!fs.existsSync(filePath)) {
+      // 文件被删除，从索引中移除
+      const db = getDb();
+      const relativePath = path.relative(MEMORY_DIR, filePath);
+      db.prepare('DELETE FROM chunks WHERE file_path = ?').run(relativePath);
+      db.prepare('DELETE FROM files WHERE path = ?').run(relativePath);
+      db.close();
+      log(`🗑️  已移除: ${relativePath}`);
+      continue;
+    }
+    
+    const result = indexFile(filePath);
+    
+    if (result.status === 'indexed') {
+      results.indexed++;
+      log(`✅ 已索引: ${result.path} (${result.chunks} 块)`);
+    } else if (result.status === 'unchanged') {
+      results.unchanged++;
+    } else {
+      results.errors++;
+      log(`❌ 失败: ${result.path} - ${result.error}`);
+    }
+  }
+  
+  log(`📊 完成: ${results.indexed} 新增, ${results.unchanged} 未变, ${results.errors} 错误`);
+  
+  isIndexing = false;
+  
+  // 如果还有剩余文件，继续处理
+  if (pendingFiles.size > 0) {
+    setImmediate(processBatch);
+  }
+}
+
+// 添加文件到队列
+function queueFile(filePath) {
+  // 只处理 .md 文件
+  if (!filePath.endsWith('.md')) return;
+  
+  // 忽略隐藏目录
+  if (filePath.includes('/.') || filePath.includes('node_modules')) return;
+  
+  pendingFiles.add(filePath);
+  
+  // 防抖处理
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => {
+    processBatch();
+  }, DEBOUNCE_MS);
+}
+
+// 主函数
+async function main() {
+  log('👁️  启动增强版文件监控...');
+  log(`📁 监控目录: ${MEMORY_DIR}`);
+  log(`⏱️  防抖时间: ${DEBOUNCE_MS}ms`);
+  log(`📦 批处理大小: ${BATCH_SIZE}`);
+  
+  // 确保日志目录存在
+  fs.mkdirSync(INDEX_DIR, { recursive: true });
+  
+  // 使用 fsevents (macOS原生)
+  let fsevents;
+  try {
+    fsevents = require('fsevents');
+  } catch (e) {
+    log('⚠️  fsevents 未安装，尝试使用 chokidar...');
+    const chokidar = require('chokidar');
+    
+    const watcher = chokidar.watch(`${MEMORY_DIR}/**/*.md`, {
+      ignored: /(^|[\/\\])\../,
+      persistent: true,
+      ignoreInitial: false
+    });
+    
+    watcher
+      .on('add', path => queueFile(path))
+      .on('change', path => queueFile(path))
+      .on('unlink', path => queueFile(path));
+    
+    log('✅ 使用 chokidar 监控已启动');
+    return;
+  }
+  
+  // 使用 fsevents
+  const stop = fsevents.watch(MEMORY_DIR, (path, flags, id) => {
+    const info = fsevents.getInfo(path, flags, id);
+    
+    if (info.event === 'modified' || info.event === 'created') {
+      queueFile(path);
+    } else if (info.event === 'removed') {
+      queueFile(path);
+    }
+  });
+  
+  log('✅ 使用 fsevents (macOS原生) 监控已启动');
+  
+  // 优雅退出
+  process.on('SIGINT', () => {
+    log('\n👋 收到退出信号，正在清理...');
+    stop();
+    process.exit(0);
+  });
+  
+  process.on('SIGTERM', () => {
+    log('\n👋 收到终止信号，正在清理...');
+    stop();
+    process.exit(0);
+  });
+}
+
+main().catch(err => {
+  console.error('❌ 启动失败:', err);
+  process.exit(1);
+});

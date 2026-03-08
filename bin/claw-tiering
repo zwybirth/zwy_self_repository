@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+#
+# claw-tiering - 记忆库自动分层脚本
+# 每天执行一次，将冷数据迁移到归档层
+#
+
+MEMORY_DIR="${OPENCLAW_MEMORY:-/Users/agents/.openclaw/memory}"
+INDEX_DB="${OPENCLAW_INDEX:-/Users/agents/.openclaw/.memory_index}/index.db"
+LOG_FILE="/Users/agents/.openclaw/.memory_index/tiering.log"
+
+# 日志函数
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+}
+
+log "🔄 开始分层任务"
+
+# 获取当前时间戳
+NOW=$(date +%s)
+SEVEN_DAYS=$((7 * 24 * 3600))
+THIRTY_DAYS=$((30 * 24 * 3600))
+
+# 遍历记忆库中的所有 .md 文件
+find "$MEMORY_DIR" -name "*.md" -type f | while read -r file; do
+    # 跳过 archive 目录
+    if [[ "$file" == "$MEMORY_DIR/archive"* ]]; then
+        continue
+    fi
+    
+    # 跳过 core 目录（热层常驻）
+    if [[ "$file" == "$MEMORY_DIR/core"* ]]; then
+        continue
+    fi
+    
+    rel_path="${file#$MEMORY_DIR/}"
+    
+    # 获取上次访问时间
+    last_access=$(stat -f %a "$file" 2>/dev/null || echo "$NOW")
+    age=$((NOW - last_access))
+    
+    # 查询当前层级
+    tier=$(sqlite3 "$INDEX_DB" "SELECT tier FROM files WHERE path = '$rel_path'" 2>/dev/null || echo "hot")
+    
+    # 分层逻辑
+    if [ $age -gt $THIRTY_DAYS ] && [ "$tier" != "cold" ]; then
+        # 30天未访问 -> 冷层
+        archive_dir="$MEMORY_DIR/archive/cold/$(dirname "$rel_path")"
+        mkdir -p "$archive_dir"
+        
+        # 打包为 tar.zst (如果 zstd 可用)
+        if command -v zstd &> /dev/null; then
+            tar --zstd -cf "$archive_dir/$(basename "$rel_path").tar.zst" -C "$MEMORY_DIR" "$rel_path"
+            rm "$file"
+            # 创建符号链接
+            ln -s "$archive_dir/$(basename "$rel_path").tar.zst" "$file"
+            sqlite3 "$INDEX_DB" "UPDATE files SET tier = 'cold' WHERE path = '$rel_path'"
+            log "❄️  归档到冷层: $rel_path"
+        fi
+        
+    elif [ $age -gt $SEVEN_DAYS ] && [ "$tier" == "hot" ]; then
+        # 7天未访问 -> 温层
+        archive_dir="$MEMORY_DIR/archive/$(dirname "$rel_path")"
+        mkdir -p "$archive_dir"
+        
+        # 移动文件并启用 APFS 压缩
+        mv "$file" "$archive_dir/"
+        chflags compressed "$archive_dir/$(basename "$rel_path")" 2>/dev/null || true
+        
+        # 创建符号链接
+        ln -s "$archive_dir/$(basename "$rel_path")" "$file"
+        
+        sqlite3 "$INDEX_DB" "UPDATE files SET tier = 'warm' WHERE path = '$rel_path'"
+        log "📦 归档到温层: $rel_path"
+    fi
+done
+
+log "✅ 分层任务完成"

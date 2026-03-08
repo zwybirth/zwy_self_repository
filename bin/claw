@@ -1,0 +1,403 @@
+#!/usr/bin/env node
+/**
+ * claw - OpenClaw 本地记忆系统 CLI
+ * 无限记忆存储系统的命令行接口
+ * 使用 Node.js 22+ 内置 sqlite 模块
+ */
+
+const { Command } = require('commander');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { DatabaseSync } = require('node:sqlite');
+const chokidar = require('chokidar');
+
+const program = new Command();
+const MEMORY_DIR = process.env.OPENCLAW_MEMORY || '/Users/agents/.openclaw/memory';
+const INDEX_DIR = process.env.OPENCLAW_INDEX || '/Users/agents/.openclaw/.memory_index';
+const DB_PATH = path.join(INDEX_DIR, 'index.db');
+
+// 数据库连接
+function getDb() {
+  return new DatabaseSync(DB_PATH);
+}
+
+// 初始化数据库
+function initDb() {
+  const db = getDb();
+  
+  // 创建 FTS5 虚拟表
+  try {
+    db.exec(`
+      CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(content, tokenize='porter');
+      
+      CREATE TABLE IF NOT EXISTS files (
+          path TEXT PRIMARY KEY,
+          mtime INTEGER,
+          size INTEGER,
+          hash TEXT,
+          tier TEXT DEFAULT 'hot',
+          last_access INTEGER
+      );
+      
+      CREATE TABLE IF NOT EXISTS chunks (
+          id TEXT PRIMARY KEY,
+          file_path TEXT,
+          start_line INTEGER,
+          end_line INTEGER,
+          content TEXT
+      );
+      
+      CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_path);
+      
+      CREATE TABLE IF NOT EXISTS meta (
+          key TEXT PRIMARY KEY,
+          value TEXT
+      );
+      
+      INSERT OR REPLACE INTO meta (key, value) VALUES ('version', '1.0');
+      INSERT OR REPLACE INTO meta (key, value) VALUES ('created_at', datetime('now'));
+    `);
+  } catch (e) {
+    console.error('数据库初始化失败:', e.message);
+  }
+  
+  db.close();
+}
+
+// 计算文件 SHA-256
+function hashFile(filePath) {
+  const content = fs.readFileSync(filePath, 'utf-8');
+  return crypto.createHash('sha256').update(content).digest('hex');
+}
+
+// 按标题分块 Markdown
+function chunkMarkdown(content, filePath) {
+  const lines = content.split('\n');
+  const chunks = [];
+  let currentChunk = { lines: [], startLine: 0 };
+  
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    // 遇到一级标题或空行分块
+    if ((line.startsWith('# ') || line.trim() === '') && currentChunk.lines.length > 0) {
+      chunks.push({
+        id: `${filePath}:${currentChunk.startLine}`,
+        file_path: filePath,
+        start_line: currentChunk.startLine,
+        end_line: i,
+        content: currentChunk.lines.join('\n')
+      });
+      currentChunk = { lines: [], startLine: i + 1 };
+    }
+    currentChunk.lines.push(line);
+  }
+  
+  // 最后一块
+  if (currentChunk.lines.length > 0) {
+    chunks.push({
+      id: `${filePath}:${currentChunk.startLine}`,
+      file_path: filePath,
+      start_line: currentChunk.startLine,
+      end_line: lines.length,
+      content: currentChunk.lines.join('\n')
+    });
+  }
+  
+  return chunks;
+}
+
+// 索引单个文件
+function indexFile(filePath) {
+  const db = getDb();
+  const stats = fs.statSync(filePath);
+  const hash = hashFile(filePath);
+  const relativePath = path.relative(MEMORY_DIR, filePath);
+  
+  // 检查是否需要更新
+  const stmt = db.prepare('SELECT hash FROM files WHERE path = ?');
+  const existing = stmt.get(relativePath);
+  
+  if (existing && existing.hash === hash) {
+    db.close();
+    return { updated: false, path: relativePath };
+  }
+  
+  // 删除旧块
+  db.prepare('DELETE FROM chunks WHERE file_path = ?').run(relativePath);
+  
+  // 解析新块
+  const content = fs.readFileSync(filePath, 'utf-8');
+  const chunks = chunkMarkdown(content, relativePath);
+  
+  // 先更新/插入文件记录（外键依赖）
+  db.prepare(`
+    INSERT OR REPLACE INTO files (path, mtime, size, hash, tier, last_access)
+    VALUES (?, ?, ?, ?, 'hot', ?)
+  `).run(relativePath, Math.floor(stats.mtimeMs / 1000), stats.size, hash, Date.now());
+  
+  // 再插入块记录
+  const insertChunk = db.prepare(`
+    INSERT INTO chunks (id, file_path, start_line, end_line, content)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+  const insertFts = db.prepare(`INSERT INTO fts (content) VALUES (?)`);
+  
+  for (const chunk of chunks) {
+    insertChunk.run(chunk.id, chunk.file_path, chunk.start_line, chunk.end_line, chunk.content);
+    insertFts.run(chunk.content);
+  }
+  
+  db.close();
+  return { updated: true, path: relativePath, chunks: chunks.length };
+}
+
+// 全量重建索引
+function rebuildIndex() {
+  const db = getDb();
+  db.prepare('DELETE FROM chunks').run();
+  db.prepare('DELETE FROM fts').run();
+  db.prepare('DELETE FROM files').run();
+  db.close();
+  
+  const mdFiles = [];
+  function findMd(dir) {
+    const items = fs.readdirSync(dir);
+    for (const item of items) {
+      const fullPath = path.join(dir, item);
+      const stat = fs.statSync(fullPath);
+      if (stat.isDirectory() && !item.startsWith('.')) {
+        findMd(fullPath);
+      } else if (item.endsWith('.md')) {
+        mdFiles.push(fullPath);
+      }
+    }
+  }
+  
+  findMd(MEMORY_DIR);
+  
+  const results = { indexed: 0, skipped: 0 };
+  for (const file of mdFiles) {
+    const result = indexFile(file);
+    if (result.updated) results.indexed++;
+    else results.skipped++;
+  }
+  
+  return results;
+}
+
+// CLI 命令定义
+program
+  .name('claw')
+  .description('OpenClaw 无限记忆存储系统 CLI')
+  .version('1.0.0');
+
+program
+  .command('init')
+  .description('初始化记忆系统和索引数据库')
+  .action(() => {
+    console.log('🔄 初始化记忆系统...');
+    initDb();
+    console.log('✅ 数据库初始化完成');
+    
+    console.log('🔄 执行初始索引...');
+    const results = rebuildIndex();
+    console.log(`✅ 完成: ${results.indexed} 个文件已索引, ${results.skipped} 个跳过`);
+  });
+
+program
+  .command('search <keyword>')
+  .description('全文搜索记忆库')
+  .option('-l, --limit <n>', '返回结果数量', '10')
+  .action((keyword, options) => {
+    const db = getDb();
+    const limit = parseInt(options.limit);
+    
+    // 使用 LIKE 查询（FTS5 porter 对中文支持不佳）
+    const pattern = `%${keyword}%`;
+    const rows = db.prepare(`
+      SELECT c.*, 0 as rank
+      FROM chunks c
+      WHERE c.content LIKE ?
+      LIMIT ?
+    `).all(pattern, limit);
+    
+    if (rows.length === 0) {
+      console.log('🔍 未找到匹配结果');
+    } else {
+      console.log(`🔍 找到 ${rows.length} 个匹配:\n`);
+      rows.forEach((row, i) => {
+        console.log(`${i + 1}. 📄 ${row.file_path}:${row.start_line}-${row.end_line}`);
+        const preview = row.content.substring(0, 200).replace(/\n/g, ' ');
+        console.log(`   ${preview}${row.content.length > 200 ? '...' : ''}\n`);
+      });
+    }
+    
+    db.close();
+  });
+
+program
+  .command('list')
+  .description('列出记忆库中的文件')
+  .option('-t, --tier <tier>', '按层级过滤 (hot/warm/cold)')
+  .action((options) => {
+    const db = getDb();
+    let sql = 'SELECT * FROM files';
+    const params = [];
+    
+    if (options.tier) {
+      sql += ' WHERE tier = ?';
+      params.push(options.tier);
+    }
+    
+    sql += ' ORDER BY last_access DESC';
+    
+    const stmt = db.prepare(sql);
+    const rows = stmt.all(...params);
+    
+    if (rows.length === 0) {
+      console.log('📂 记忆库为空');
+    } else {
+      console.log(`📂 共 ${rows.length} 个文件:\n`);
+      rows.forEach(row => {
+        const tierIcon = row.tier === 'hot' ? '🔥' : row.tier === 'warm' ? '📦' : '❄️';
+        const size = (row.size / 1024).toFixed(1);
+        console.log(`${tierIcon} ${row.path} (${size}KB, ${row.tier})`);
+      });
+    }
+    
+    db.close();
+  });
+
+program
+  .command('get <filePath>')
+  .description('查看文件内容')
+  .action((filePath) => {
+    const fullPath = path.join(MEMORY_DIR, filePath);
+    if (!fs.existsSync(fullPath)) {
+      console.error(`❌ 文件不存在: ${filePath}`);
+      process.exit(1);
+    }
+    
+    // 更新访问时间
+    const db = getDb();
+    db.prepare('UPDATE files SET last_access = ? WHERE path = ?').run(Date.now(), filePath);
+    db.close();
+    
+    const content = fs.readFileSync(fullPath, 'utf-8');
+    console.log(content);
+  });
+
+program
+  .command('index')
+  .description('索引新文件或更新现有文件')
+  .argument('[file]', '指定文件路径（相对于 memory 目录）')
+  .action((file) => {
+    if (file) {
+      const fullPath = path.join(MEMORY_DIR, file);
+      if (!fs.existsSync(fullPath)) {
+        console.error(`❌ 文件不存在: ${file}`);
+        process.exit(1);
+      }
+      const result = indexFile(fullPath);
+      console.log(result.updated 
+        ? `✅ 已索引: ${result.path} (${result.chunks} 块)`
+        : `⏭️  无需更新: ${result.path}`);
+    } else {
+      console.log('🔄 正在重建完整索引...');
+      const results = rebuildIndex();
+      console.log(`✅ 完成: ${results.indexed} 个文件已索引, ${results.skipped} 个跳过`);
+    }
+  });
+
+program
+  .command('rebuild')
+  .description('完全重建索引')
+  .action(() => {
+    console.log('🔄 正在重建完整索引...');
+    const results = rebuildIndex();
+    console.log(`✅ 完成: ${results.indexed} 个文件已索引, ${results.skipped} 个跳过`);
+  });
+
+program
+  .command('watch')
+  .description('启动文件监控守护进程')
+  .action(() => {
+    console.log('👁️  启动文件监控...');
+    console.log(`📁 监控目录: ${MEMORY_DIR}`);
+    
+    const watcher = chokidar.watch(`${MEMORY_DIR}/**/*.md`, {
+      ignored: /(^|[\/\\])\../,
+      persistent: true
+    });
+    
+    const indexQueue = new Set();
+    let timeout = null;
+    
+    const processQueue = () => {
+      for (const filePath of indexQueue) {
+        try {
+          const result = indexFile(filePath);
+          if (result.updated) {
+            console.log(`📝 已更新索引: ${result.path} (${result.chunks} 块)`);
+          }
+        } catch (err) {
+          console.error(`❌ 索引失败: ${filePath}`, err.message);
+        }
+      }
+      indexQueue.clear();
+    };
+    
+    watcher
+      .on('add', path => {
+        indexQueue.add(path);
+        clearTimeout(timeout);
+        timeout = setTimeout(processQueue, 2000);
+      })
+      .on('change', path => {
+        indexQueue.add(path);
+        clearTimeout(timeout);
+        timeout = setTimeout(processQueue, 2000);
+      })
+      .on('unlink', path => {
+        const db = getDb();
+        const relativePath = path.relative(MEMORY_DIR, path);
+        db.prepare('DELETE FROM chunks WHERE file_path = ?').run(relativePath);
+        db.prepare('DELETE FROM files WHERE path = ?').run(relativePath);
+        db.close();
+        console.log(`🗑️  已移除: ${relativePath}`);
+      });
+    
+    console.log('✅ 监控已启动，按 Ctrl+C 停止');
+  });
+
+program
+  .command('stats')
+  .description('显示记忆库统计信息')
+  .action(() => {
+    const db = getDb();
+    const stats = db.prepare(`
+      SELECT 
+        (SELECT COUNT(*) FROM files) as file_count,
+        (SELECT COUNT(*) FROM chunks) as chunk_count,
+        (SELECT COALESCE(SUM(size), 0) FROM files) as total_size,
+        (SELECT COUNT(*) FROM files WHERE tier = 'hot') as hot_count,
+        (SELECT COUNT(*) FROM files WHERE tier = 'warm') as warm_count,
+        (SELECT COUNT(*) FROM files WHERE tier = 'cold') as cold_count
+    `).get();
+    
+    console.log('📊 记忆库统计:\n');
+    console.log(`📄 文件总数: ${stats.file_count}`);
+    console.log(`🧩 文本块数: ${stats.chunk_count}`);
+    console.log(`💾 总大小: ${(stats.total_size / 1024).toFixed(2)} KB`);
+    console.log(`\n📈 分层分布:`);
+    console.log(`   🔥 热层: ${stats.hot_count}`);
+    console.log(`   📦 温层: ${stats.warm_count}`);
+    console.log(`   ❄️  冷层: ${stats.cold_count}`);
+    
+    db.close();
+  });
+
+// 初始化数据库并运行
+initDb();
+program.parse();
